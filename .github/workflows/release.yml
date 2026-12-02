@@ -1,0 +1,359 @@
+name: release
+
+# 由 F:/07_AI项目/_通用工具/公开编译/同步公开仓库.py 生成；公开仓库只放编译需要的代码，密钥全在仓库 Secrets 里。
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "测试通过后签名上传 App Store Connect"
+        type: boolean
+        default: true
+      flow:
+        description: "跑界面流程测试并导出截图（不上传）"
+        type: boolean
+        default: false
+      record:
+        description: "只跑 testReviewDemo 并录屏给苹果审核（2.1 要录屏时用）"
+        type: boolean
+        default: false
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      PROJECT: VoicemailKeeper
+      APP_ID: com.hgsldswk.voicemailkeeper
+      BUILD_NUMBER: ${{ github.run_number }}
+      BUILD_OFFSET: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: 选最新正式版 Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate' | sort -V | tail -1)
+          sudo xcode-select -s "$XC"; xcodebuild -version
+      - run: brew install xcodegen && xcodegen generate
+      - name: 单元测试
+        run: |
+          DEVICE=$(xcrun simctl list devices available -j | python3 ci/pick_simulator.py)
+          set -o pipefail
+          options=()
+          if [[ -f "${PROJECT}Tests/EffectSampleTests.swift" ]]; then
+            mkdir -p build
+            options=(-resultBundlePath build/unit.xcresult -parallel-testing-enabled NO
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 900
+              -maximum-test-execution-time-allowance 1200)
+          fi
+          xcodebuild test -project "$PROJECT.xcodeproj" -scheme "$PROJECT" -destination "id=$DEVICE" \
+            -skip-testing:"${PROJECT}UITests" "${options[@]}" CODE_SIGNING_ALLOWED=NO | tee build.log \
+            | grep -E "error:|Test Case .* failed|TEST (SUCCEEDED|FAILED)|BUILD (SUCCEEDED|FAILED)"
+          grep -q "TEST SUCCEEDED" build.log
+      - name: 界面流程测试与截图
+        if: inputs.flow
+        run: |
+          DEVICE=$(xcrun simctl list devices available -j | python3 ci/pick_simulator.py --promax 2>/dev/null || xcrun simctl list devices available -j | python3 ci/pick_simulator.py)
+          SCHEME="${PROJECT}UI"
+          xcodebuild -list -project "$PROJECT.xcodeproj" | grep -q "^ *${SCHEME}$" || SCHEME="$PROJECT"
+          mkdir -p build
+          ONLY="${PROJECT}UITests"
+          # 11-23 钩针方块排版 2.1 要求录屏：record=true 时只跑演示用例并用模拟器录屏
+          if [ "${{ inputs.record }}" = "true" ]; then
+            T=$(grep -rl "func testReviewDemo" "${PROJECT}UITests" | head -1)
+            [ -n "$T" ] && ONLY="${PROJECT}UITests/$(basename "$T" .swift)/testReviewDemo"
+            xcrun simctl boot "$DEVICE" || true
+            xcrun simctl bootstatus "$DEVICE" -b || true
+            xcrun simctl io "$DEVICE" recordVideo --codec=h264 --force build/review.mp4 & REC=$!
+            sleep 3
+          fi
+          set +e
+          env -u SHOTS_DIR -u TEST_RUNNER_SHOTS_DIR xcodebuild test -project "$PROJECT.xcodeproj" -scheme "$SCHEME" \
+            -destination "id=$DEVICE" -only-testing:"$ONLY" \
+            -retry-tests-on-failure -test-iterations 2 \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
+            -resultBundlePath build/flow.xcresult CODE_SIGNING_ALLOWED=NO > flow.log 2>&1
+          status=$?
+          if [ -n "${REC:-}" ]; then kill -INT $REC || true; wait $REC || true; fi
+          set -e
+          grep -iE "Test Case .* (passed|failed)|error:|TEST (SUCCEEDED|FAILED)|crash|Restarting after" flow.log | tail -80 || true
+          FLOW_TEST_STATUS=$status FLOW_RECORD='${{ inputs.record }}' python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+          import shutil
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+
+          bundle = Path('build/flow.xcresult')
+          log = Path('flow.log')
+          status = int(os.environ['FLOW_TEST_STATUS'])
+          record = os.environ['FLOW_RECORD'] == 'true'
+
+          def test_results(kind, *args):
+              return json.loads(subprocess.check_output([
+                  'xcrun', 'xcresulttool', 'get', 'test-results', kind,
+                  '--path', str(bundle), *args,
+              ]))
+
+          def nodes(items):
+              for item in items:
+                  yield item
+                  yield from nodes(item.get('children', []))
+
+          def case_results():
+              cases = {}
+              completed = []
+              for case in nodes(test_results('tests')['testNodes']):
+                  if case['nodeType'] != 'Test Case':
+                      continue
+                  identifier = case['nodeIdentifier']
+                  repetitions = [n for n in nodes(case.get('children', [])) if n['nodeType'] == 'Repetition']
+                  if len(repetitions) > 2:
+                      raise ValueError(f'无法确认用例的两次运行顺序：{identifier}')
+                  attempts = repetitions or [case]
+                  result = attempts[-1].get('result')
+                  if result == 'Passed' and len(attempts) == 2 and attempts[0].get('result') == 'Failed':
+                      messages = [n['name'] for n in nodes(attempts[0].get('children', []))
+                                  if n['nodeType'] == 'Failure Message']
+                      detail = ' / '.join(' '.join(message.split()) for message in messages)
+                      line = f'FLAKY {identifier} 首次失败，重试通过'
+                      if detail:
+                          line += f'：{detail}'
+                      print(line, flush=True)
+                      with log.open('a', encoding='utf-8') as stream:
+                          stream.write(f'\n{line}\n')
+                  completed.append(result)
+                  if result == 'Passed':
+                      for key in {identifier, case.get('nodeIdentifierURL')} - {None}:
+                          if key in cases:
+                              raise ValueError(f'用例标识重复：{key}')
+                          cases[key] = (case.get('nodeIdentifierURL') or identifier, len(attempts))
+              if not status and (not cases or set(completed) - {'Passed', 'Skipped', 'Expected Failure'}):
+                  raise ValueError('界面流程没有可确认的通过结果，或有用例最终失败')
+              return cases
+
+          def attachment_ids(activities):
+              for activity in activities:
+                  for attachment in activity.get('attachments', []):
+                      if attachment.get('uuid'):
+                          yield attachment['uuid'].lower()
+                  yield from attachment_ids(activity.get('childActivities', []))
+
+          def png_digest(path):
+              with path.open('rb') as stream:
+                  if stream.read(8) != b'\x89PNG\r\n\x1a\n' or path.stat().st_size < 45:
+                      raise ValueError(f'截图格式无效：{path.name}')
+                  stream.seek(-12, os.SEEK_END)
+                  if stream.read() != b'\x00\x00\x00\x00IEND\xaeB\x60\x82':
+                      raise ValueError(f'截图文件不完整：{path.name}')
+                  stream.seek(0)
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          def store_page(attachment):
+              stem = Path(attachment.get('suggestedHumanReadableName') or '').stem
+              stem = re.sub(r'_\d+_[0-9a-f-]{36}$', '', stem, flags=re.I)
+              return stem if stem.startswith(('store-', 'paid-')) else None
+
+          def export_passed(cases, raw, selected):
+              subprocess.run(['xcrun', 'xcresulttool', 'export', 'attachments',
+                              '--path', str(bundle), '--output-path', str(raw)], check=True)
+              manifest = json.loads((raw / 'manifest.json').read_text(encoding='utf-8'))
+              selected.mkdir()
+              groups = []
+              pages = {}
+              for group in manifest:
+                  case = cases.get(group.get('testIdentifierURL')) or cases.get(group.get('testIdentifier'))
+                  if case is None:
+                      continue
+                  identifier, count = case
+                  final_ids = None
+                  if count > 1:
+                      runs = test_results('activities', '--test-id', identifier)['testRuns']
+                      if len(runs) != count:
+                          raise ValueError(f'结果包中的用例轮次与活动记录不一致：{identifier}')
+                      final_ids = set(attachment_ids(runs[-1].get('activities', [])))
+                  kept = []
+                  first_pages = set()
+                  final_pages = set()
+                  for item in group['attachments']:
+                      name = item['exportedFileName']
+                      if Path(name).name != name:
+                          raise ValueError(f'附件文件名无效：{name}')
+                      source = raw / name
+                      is_png = source.suffix.lower() == '.png'
+                      page = store_page(item) if is_png else None
+                      if final_ids is not None and source.stem.lower() not in final_ids:
+                          if page:
+                              first_pages.add(page)
+                          continue
+                      if item.get('isAssociatedWithFailure'):
+                          continue
+                      if not source.is_file() or not source.stat().st_size:
+                          raise ValueError(f'结果包导出缺少附件：{name}')
+                      if is_png:
+                          digest = png_digest(source)
+                          if page:
+                              final_pages.add(page)
+                              pages.setdefault(page, set()).add(digest)
+                      shutil.copy2(source, selected / name)
+                      kept.append(item)
+                  if missing := first_pages - final_pages:
+                      raise ValueError(f'{identifier} 最终通过轮次缺少截图：' + '、'.join(sorted(missing)))
+                  if kept:
+                      groups.append({**group, 'attachments': kept})
+              if not any(p.suffix.lower() == '.png' for p in selected.iterdir()):
+                  raise ValueError('通过的界面用例没有导出 PNG 截图')
+              (selected / 'manifest.json').write_text(json.dumps(groups, ensure_ascii=False), encoding='utf-8')
+              return pages
+
+          def run_exporter(exporter, selected, output):
+              # 让各 App 继续使用自己的截图命名和缺页检查，只向它提供筛选后的附件。
+              original_run = subprocess.run
+              attachment_command = ['xcrun', 'xcresulttool', 'export', 'attachments']
+
+              def export_filtered(args, *positional, **options):
+                  if list(args[:4]) != attachment_command:
+                      return original_run(args, *positional, **options)
+                  target = Path(args[args.index('--output-path') + 1])
+                  shutil.copytree(selected, target, dirs_exist_ok=True)
+                  return subprocess.CompletedProcess(args, 0)
+
+              extras = []
+              if re.search(r'[\x27\x22]--require-store[\x27\x22]', exporter.read_text(encoding='utf-8')):
+                  extras.append('--require-store')
+              with patch.object(subprocess, 'run', export_filtered), \
+                   patch.object(sys, 'argv', [str(exporter), str(bundle), str(output), *extras]):
+                  runpy.run_path(str(exporter), run_name='__main__')
+
+          def publish_shots(cases):
+              with TemporaryDirectory(prefix='flow-', dir='build') as temp:
+                  temp = Path(temp)
+                  selected = temp / 'passed-attachments'
+                  pages = export_passed(cases, temp / 'raw-attachments', selected)
+                  output = temp / 'flow_shots'
+                  exporter = Path('ci/export_shots.py')
+                  if exporter.is_file():
+                      try:
+                          run_exporter(exporter, selected, output)
+                      except SystemExit as error:
+                          if error.code not in (None, 0):
+                              raise
+                  else:
+                      shutil.copytree(selected, output)
+                  pngs = sorted(output.rglob('*.png'))
+                  if not pngs:
+                      raise ValueError('截图目录没有 PNG 文件')
+                  digests = {path: png_digest(path) for path in pngs}
+                  actual = set(digests.values())
+                  available = {png_digest(path) for path in selected.glob('*.png')}
+                  if actual - available:
+                      raise ValueError('截图目录含有无法追溯到通过轮次的 PNG 文件')
+                  missing = sorted(page for page, sources in pages.items() if sources.isdisjoint(actual))
+                  if missing:
+                      raise ValueError('截图导出缺页：' + '、'.join(missing))
+                  (output / 'screenshots.txt').write_text(
+                      ''.join(f'{digests[path]}  {path.relative_to(output).as_posix()}\n' for path in pngs),
+                      encoding='utf-8',
+                  )
+                  output.rename('flow_shots')
+                  print(f'已校验 {len(pngs)} 个 PNG 文件')
+
+          try:
+              cases = case_results() if bundle.is_dir() else {}
+              if status:
+                  sys.exit(status)
+              if not cases:
+                  raise ValueError('缺少界面测试结果包')
+              if record:
+                  video = Path('build/review.mp4')
+                  if not video.is_file() or not video.stat().st_size:
+                      raise ValueError('缺少审核录屏')
+                  Path('flow_shots').mkdir()
+                  video.rename('flow_shots/review.mp4')
+              else:
+                  publish_shots(cases)
+          except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+              print(f'界面结果处理失败：{error}', file=sys.stderr)
+              sys.exit(status or 1)
+          PY
+      - name: 导出效果样本
+        if: ${{ !cancelled() && !inputs.record }}
+        run: |
+          if [[ -d build/unit.xcresult && -f "${PROJECT}Tests/EffectSampleTests.swift" ]]; then
+            python3 -I ci/export_shots.py build/unit.xcresult flow_shots --effects
+          fi
+      - name: 上传截图
+        if: ${{ !cancelled() && ((success() && (inputs.flow)) || hashFiles('flow_shots/effect/effect.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flow_shots
+          path: |
+            flow_shots/**/*.png
+            flow_shots/*.mp4
+            flow_shots/screenshots.txt
+            flow_shots/effect/effect.json
+            flow.log
+      - name: 导入证书、描述文件和接口密钥
+        if: inputs.upload
+        env:
+          DIST_P12: ${{ secrets.DIST_P12 }}
+          DIST_P12_PASSWORD: ${{ secrets.DIST_P12_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          PROFILES_TGZ: ${{ secrets.PROFILES_TGZ }}
+        run: |
+          set -euo pipefail
+          KC=$RUNNER_TEMP/sign.keychain-db
+          security create-keychain -p ci "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p ci "$KC"
+          printf '%s' "$DIST_P12" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -P "$DIST_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k ci "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          mkdir -p "$RUNNER_TEMP/profiles"
+          printf '%s' "$PROFILES_TGZ" | tr -d '[:space:]' | base64 --decode | tar -xz -C "$RUNNER_TEMP/profiles"
+          for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$d"
+            for f in "$RUNNER_TEMP"/profiles/*.mobileprovision; do
+              uuid=$(security cms -D -i "$f" | plutil -extract UUID raw -o - -)
+              cp "$f" "$d/$uuid.mobileprovision"
+            done
+          done
+          mkdir -p "$HOME/keys"
+          printf '%s' "$ASC_KEY_P8" > "$HOME/keys/AuthKey.p8"
+      - name: 归档并上传
+        if: inputs.upload
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          NUM=$((BUILD_NUMBER + BUILD_OFFSET))
+          echo "构建号 $NUM"
+          xcodebuild archive -project "$PROJECT.xcodeproj" -scheme "$PROJECT" -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "build/$PROJECT.xcarchive" \
+            APP_ID="$APP_ID" DEVELOPMENT_TEAM="$TEAM_ID" CURRENT_PROJECT_VERSION="$NUM" > archive.log 2>&1 \
+            || { grep -E "error:" archive.log | head -40; tail -40 archive.log; exit 1; }
+          if [ -f ci/export_options.py ]; then python3 ci/export_options.py > build/ExportOptions.plist
+          else sed "s/__TEAM_ID__/$TEAM_ID/" ci/ExportOptions.plist > build/ExportOptions.plist; fi
+          xcodebuild -exportArchive -archivePath "build/$PROJECT.xcarchive" \
+            -exportOptionsPlist build/ExportOptions.plist -exportPath build/export \
+            -authenticationKeyPath "$HOME/keys/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          echo "已上传，构建号 $NUM" >> "$GITHUB_STEP_SUMMARY"
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            build.log
+            archive.log
+            flow.log
